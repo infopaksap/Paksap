@@ -1,0 +1,155 @@
+name: PAKSAP CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.12.0
+          cache: npm
+
+      - name: Set up Java for Android and Firebase Emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run lint
+
+      - name: Production web and server build
+        run: npm run build
+
+      - name: Pairing engine tests
+        run: npm run test:pairing
+
+      - name: Pairing storage tests
+        run: npm run test:pairing-storage
+
+      - name: Firestore security and persistence tests
+        env:
+          FIREBASE_PROJECT_ID: demo-paksap
+        run: npx firebase emulators:exec --only firestore --project demo-paksap "npm run test:firestore"
+
+      - name: P2P messaging bridge tests
+        run: npm run test:p2p-bridge
+
+      - name: P2P hook integration tests
+        run: npm run test:p2p-hook
+
+      - name: P2P file-transfer protocol tests
+        run: npm run test:p2p-file
+
+      - name: Sync Android Capacitor project
+        run: npx cap sync android
+
+      - name: Build Android debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon assembleDebug
+
+      - name: Upload web build
+        uses: actions/upload-artifact@v4
+        with:
+          name: paksap-web-build
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Android debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: paksap-android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  github-release:
+    # Prevent publishing debug/preview artifacts as a production release.
+    # Set repository variable PAKSAP_RELEASE_APPROVED=true only after the
+    # readiness audit, signed platform builds, and external smoke tests pass.
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PAKSAP_RELEASE_APPROVED == 'true'
+    needs: [verify, ios-simulator, windows-desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+
+      - name: Publish GitHub release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/paksap-web-build/**
+
+  ios-simulator:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.12.0
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build web assets
+        run: npm run build
+      - name: Generate and sync iOS Capacitor project
+        run: |
+          npx cap add ios
+          npx cap sync ios
+      - name: Build iOS simulator application
+        run: xcodebuild -workspace ios/App/App.xcworkspace -scheme App -sdk iphonesimulator -configuration Debug -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build
+      - name: Upload iOS simulator app
+        uses: actions/upload-artifact@v4
+        with:
+          name: paksap-ios-simulator-app
+          path: ios/build/Build/Products/Debug-iphonesimulator/App.app
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build Windows desktop client
+        run: dotnet publish windows/Paksap.Desktop/Paksap.Desktop.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output windows/publish
+      - name: Upload Windows desktop client
+        uses: actions/upload-artifact@v4
+        with:
+          name: paksap-windows-desktop
+          path: windows/publish/
+          if-no-files-found: error
+          retention-days: 14

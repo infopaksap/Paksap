@@ -1,0 +1,13 @@
+{
+  "name": "Paksap",
+  "short_name": "Paksap",
+  "description": "Private messaging, voice calls, and video calls.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0B141A",
+  "theme_color": "#0B141A",
+  "icons": [
+    { "src": "/paksap-icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

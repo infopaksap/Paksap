@@ -1,0 +1,10 @@
+// Deprecated: PAKSAP attachments now travel directly over WebRTC DataChannels.
+// This deny-all policy is intentionally safe if accidentally deployed.
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
