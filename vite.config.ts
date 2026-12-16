@@ -7,6 +7,8 @@ import {visualizer} from 'rollup-plugin-visualizer';
 
 export default defineConfig(() => {
   return {
+    // GitHub project Pages is served from /Paksap/; local and server deployments stay at /.
+    base: process.env.GITHUB_PAGES === 'true' ? '/Paksap/' : '/',
     plugins: [
       react(),
       tailwindcss(),
