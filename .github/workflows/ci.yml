@@ -106,7 +106,7 @@ jobs:
             release-assets/paksap-web-build/**
 
   ios-simulator:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Checkout
