@@ -1,13 +1,10 @@
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import type { Request, Response, Router } from 'express';
 import express from 'express';
-import { applicationDefault, cert, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { OAuth2Client } from 'google-auth-library';
 import type { PairingStorage, StorageResult } from './pairingStorage.ts';
 import { InMemoryPairingStorage } from './inMemoryPairingStorage.ts';
-import { FirestorePairingStorage } from './firestorePairingStorage.ts';
+import { PostgresPairingStorage } from './postgresPairingStorage.ts';
 
 const ID_REGEX = /^[a-zA-Z0-9_\-]{1,128}$/;
 
@@ -82,7 +79,7 @@ export interface PairingEngineOptions {
   pairingTtlMs?: number;
   sessionTtlMs?: number;
   sessionSecret?: string;
-  verifyFirebaseIdToken?: (idToken: string) => Promise<{ uid: string; email?: string; emailVerified?: boolean }>;
+  verifyGoogleIdToken?: (idToken: string) => Promise<{ uid: string; email: string; name?: string; picture?: string }>;
   onPairingStatusPush?: (pairingId: string, payload: Record<string, unknown>) => void;
   onDeviceRevokedPush?: (uid: string, deviceId: string) => void;
   onSnapshotUpdatedPush?: (uid: string, targetDeviceId: string, encryptedSnapshot: string) => void;
@@ -97,67 +94,24 @@ function safeCompare(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function loadFirebaseProjectId(): string | null {
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
-    if (!raw.projectId || raw.projectId === 'remixed-project-id') return null;
-    return raw.projectId;
-  } catch {
-    return null;
-  }
-}
-
-function defaultVerifyFirebaseIdToken() {
-  const projectId = process.env.FIREBASE_PROJECT_ID || loadFirebaseProjectId();
-  if (projectId) {
-    const serviceAccountRaw =
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-      (process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64
-        ? Buffer.from(process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64, 'base64').toString('utf8')
-        : '');
-    let credential;
-    if (serviceAccountRaw) {
-      const serviceAccount = JSON.parse(serviceAccountRaw) as {
-        project_id?: string;
-        client_email?: string;
-        private_key?: string;
-      };
-      if (!serviceAccount.client_email || !serviceAccount.private_key) {
-        throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is missing client_email or private_key.');
-      }
-      credential = cert({
-        projectId: serviceAccount.project_id || projectId,
-        clientEmail: serviceAccount.client_email,
-        privateKey: serviceAccount.private_key.replace(/\\n/g, '\n'),
-      });
-    } else {
-      credential = applicationDefault();
-    }
-    const app =
-      getApps().find((existing) => existing.name === 'paksap-admin') ||
-      initializeApp({ credential, projectId }, 'paksap-admin');
-    const adminAuth = getAuth(app);
-    return async (idToken: string) => {
-      const decoded = await adminAuth.verifyIdToken(idToken);
-      return {
-        uid: decoded.uid,
-        email: decoded.email,
-        emailVerified: decoded.email_verified,
-      };
-    };
-  }
-  return async () => {
-    throw new Error('Firebase projectId not configured');
-  };
+const googleOAuthClient = new OAuth2Client();
+async function defaultVerifyGoogleIdToken(idToken: string): Promise<{ uid: string; email: string; name?: string; picture?: string }> {
+  const audience = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID;
+  if (!audience) throw new Error('GOOGLE_CLIENT_ID is not configured.');
+  const ticket = await googleOAuthClient.verifyIdToken({ idToken, audience });
+  const payload = ticket.getPayload();
+  const email = payload?.email?.trim().toLowerCase();
+  if (!email || !/^[^@\s]+@gmail\.com$/.test(email)) throw new Error('A Google Gmail account is required.');
+  // Do not gate access on email_verified: the product requirement is no email-verification step.
+  // Signature, issuer, audience and expiry are still verified by Google OAuth client.
+  return { uid: email, email, name: payload?.name, picture: payload?.picture };
 }
 
 export class PairingEngine {
   readonly pairingTtlMs: number;
   readonly sessionTtlMs: number;
   private readonly sessionSecret: string;
-  private readonly verifyFirebaseToken: (idToken: string) => Promise<{ uid: string; email?: string; emailVerified?: boolean }>;
+  private readonly verifyGoogleToken: (idToken: string) => Promise<{ uid: string; email: string; name?: string; picture?: string }>;
   private readonly options: PairingEngineOptions;
   private readonly storage: PairingStorage;
 
@@ -169,28 +123,26 @@ export class PairingEngine {
     if (production && (!configuredSecret || configuredSecret.length < 32)) {
       throw new Error('PAKSAP_SESSION_SECRET must be configured with at least 32 characters in production.');
     }
-    const firebaseCredentialConfigured = Boolean(
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 ||
-      process.env.GOOGLE_APPLICATION_CREDENTIALS
-    );
-    if (production && !options.storage && !firebaseCredentialConfigured) {
-      throw new Error('Configure Firebase Admin credentials before starting the production pairing service.');
+    if (production && !options.storage && !process.env.DATABASE_URL) {
+      throw new Error('DATABASE_URL must be configured for PostgreSQL pairing storage.');
     }
     this.sessionSecret = configuredSecret || crypto.randomBytes(32).toString('hex');
-    this.verifyFirebaseToken = options.verifyFirebaseIdToken ?? defaultVerifyFirebaseIdToken();
+    this.verifyGoogleToken = options.verifyGoogleIdToken ?? defaultVerifyGoogleIdToken;
     this.options = options;
-    this.storage = options.storage ?? (production ? new FirestorePairingStorage() : new InMemoryPairingStorage());
-    if (production && !(this.storage instanceof FirestorePairingStorage)) {
-      throw new Error('Production pairing must use FirestorePairingStorage. In-memory/custom storage is not allowed.');
+    this.storage = options.storage ?? (production ? new PostgresPairingStorage() : new InMemoryPairingStorage());
+    if (production && !(this.storage instanceof PostgresPairingStorage)) {
+      throw new Error('Production pairing must use PostgresPairingStorage. In-memory/custom storage is not allowed.');
     }
   }
 
-  async verifyFirebaseIdToken(idToken: string): Promise<{ uid: string; email?: string; emailVerified?: boolean }> {
-    if (!idToken || idToken.length > 8192) throw new Error('A valid Firebase ID token is required.');
-    const verified = await this.verifyFirebaseToken(idToken);
-    if (!verified.uid || !ID_REGEX.test(verified.uid)) throw new Error('Firebase ID token contains an invalid user ID.');
-    return verified;
+  async verifyGoogleIdToken(idToken: string): Promise<{ uid: string; email: string; name?: string; picture?: string }> {
+    if (!idToken || idToken.length > 8192) throw new Error('A valid Google ID token is required.');
+    const verified = await this.verifyGoogleToken(idToken);
+    const email = verified.email?.trim().toLowerCase();
+    if (!email || !/^[^@\s]+@gmail\.com$/.test(email) || verified.uid !== email) {
+      throw new Error('Google identity must resolve to the normalized Gmail account ID.');
+    }
+    return { ...verified, uid: email, email };
   }
 
   private async checkRateLimit(key: string, max: number, windowMs: number): Promise<boolean> {
@@ -233,7 +185,7 @@ export class PairingEngine {
       .catch(() => null);
   }
 
-  async authenticateBearer(authHeader: string | undefined): Promise<{ uid: string; authType: 'firebase' | 'linked_pc'; deviceId?: string; sessionId?: string } | null> {
+  async authenticateBearer(authHeader: string | undefined): Promise<{ uid: string; authType: 'google' | 'linked_pc'; deviceId?: string; sessionId?: string } | null> {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const token = authHeader.slice(7).trim();
     if (!token) return null;
@@ -242,9 +194,9 @@ export class PairingEngine {
       return session ? { uid: session.uid, authType: 'linked_pc', deviceId: session.deviceId, sessionId: session.sessionId } : null;
     }
     try {
-      const decoded = await this.verifyFirebaseToken(token);
-      if (!decoded.uid || !ID_REGEX.test(decoded.uid) || decoded.emailVerified !== true) return null;
-      return { uid: decoded.uid, authType: 'firebase' };
+      const decoded = await this.verifyGoogleIdToken(token);
+      if (!decoded.uid || !decoded.email) return null;
+      return { uid: decoded.uid, authType: 'google' };
     } catch { return null; }
   }
 
@@ -327,10 +279,10 @@ export class PairingEngine {
         if (!await this.checkRateLimit(`inspect:${this.getClientIp(req)}`, 20, 60_000)) { res.status(429).json({ error: 'Rate limit exceeded.' }); return; }
         const auth = req.headers.authorization;
         if (!auth?.startsWith('Bearer ')) { res.status(401).json({ error: 'Authentication required.' }); return; }
-        let user: { uid: string; email?: string; emailVerified?: boolean };
+        let user: { uid: string; email: string; name?: string; picture?: string };
         try {
-          user = await this.verifyFirebaseToken(auth.slice(7).trim());
-          if (!user.uid || !ID_REGEX.test(user.uid) || user.emailVerified !== true) throw new Error('Verified Firebase account required.');
+          user = await this.verifyGoogleIdToken(auth.slice(7).trim());
+          if (!user.uid || !user.email) throw new Error('Valid Google Gmail account required.');
         } catch { res.status(401).json({ error: 'A valid, verified mobile authentication session is required.' }); return; }
         const pid = typeof req.query.pid === 'string' ? req.query.pid : '';
         const ch = typeof req.query.ch === 'string' ? req.query.ch : '';
@@ -349,11 +301,11 @@ export class PairingEngine {
         if (!await this.checkRateLimit(`approve:${this.getClientIp(req)}`, 15, 60_000)) { res.status(429).json({ error: 'Too many approval attempts.' }); return; }
         const auth = req.headers.authorization;
         if (!auth?.startsWith('Bearer ')) { res.status(401).json({ error: 'Authenticated mobile session required.' }); return; }
-        let user: { uid: string; email?: string; emailVerified?: boolean };
+        let user: { uid: string; email: string; name?: string; picture?: string };
         try {
-          user = await this.verifyFirebaseToken(auth.slice(7).trim());
-          if (!user.uid || !ID_REGEX.test(user.uid) || user.emailVerified !== true) throw new Error('Verified Firebase account required.');
-        } catch { res.status(401).json({ error: 'A valid, verified mobile Firebase ID token is required.' }); return; }
+          user = await this.verifyGoogleIdToken(auth.slice(7).trim());
+          if (!user.uid || !user.email) throw new Error('Valid Google Gmail account required.');
+        } catch { res.status(401).json({ error: 'A valid, verified mobile Google ID token is required.' }); return; }
         const body = (req.body || {}) as { pairingId?: string; challenge?: string; wrappedKeyBundle?: string; encryptedSnapshot?: string; mobileEcdhPub?: string; mobileSignPub?: string; mobileProfile?: Record<string, unknown> };
         const pid = typeof body.pairingId === 'string' ? body.pairingId : '';
         const p = await this.storage.getPairing(pid);
@@ -376,11 +328,11 @@ export class PairingEngine {
         if (!await this.checkRateLimit(`reject:${this.getClientIp(req)}`, 10, 60_000)) { res.status(429).json({ error: 'Too many rejection attempts.' }); return; }
         const auth = req.headers.authorization;
         if (!auth?.startsWith('Bearer ')) { res.status(401).json({ error: 'Authentication required.' }); return; }
-        let user: { uid: string; email?: string; emailVerified?: boolean };
+        let user: { uid: string; email: string; name?: string; picture?: string };
         try {
-          user = await this.verifyFirebaseToken(auth.slice(7).trim());
-          if (!user.uid || !ID_REGEX.test(user.uid) || user.emailVerified !== true) throw new Error('Verified Firebase account required.');
-        } catch { res.status(401).json({ error: 'A valid, verified mobile session is required.' }); return; }
+          user = await this.verifyGoogleIdToken(auth.slice(7).trim());
+          if (!user.uid || !user.email) throw new Error('Valid Google Gmail account required.');
+        } catch { res.status(401).json({ error: 'A valid Google session is required.' }); return; }
         const body = (req.body || {}) as { pairingId?: string; challenge?: string };
         const result = await this.storage.rejectPairing(typeof body.pairingId === 'string' ? body.pairingId : '', typeof body.challenge === 'string' ? body.challenge : '', user.uid, Date.now());
         if (result.status !== 'success') { this.sendStorageError(res, result, 'Unable to reject pairing.'); return; }
@@ -410,7 +362,7 @@ export class PairingEngine {
       try {
         if (!await this.checkRateLimit(`register-device:${this.getClientIp(req)}`, 12, 60_000)) { res.status(429).json({ error: 'Too many device registration attempts.' }); return; }
         const auth = await this.authenticateBearer(req.headers.authorization);
-        if (!auth || auth.authType !== 'firebase') { res.status(401).json({ error: 'Firebase authentication required.' }); return; }
+        if (!auth || auth.authType !== 'google') { res.status(401).json({ error: 'Google sign-in required.' }); return; }
         const body = (req.body || {}) as { deviceId?: string; deviceName?: string; deviceType?: 'mobile' | 'desktop' | 'tablet' | 'web'; browser?: string; deviceEcdhPub?: string; deviceSignPub?: string; deviceFingerprint?: string };
         if (!body.deviceId || !ID_REGEX.test(body.deviceId)) { res.status(400).json({ error: 'Invalid deviceId.' }); return; }
         const now = Date.now();
@@ -482,7 +434,7 @@ export class PairingEngine {
       try {
         if (!await this.checkRateLimit(`snapshot-sync:${this.getClientIp(req)}`, 30, 60_000)) { res.status(429).json({ error: 'Too many snapshot sync requests.' }); return; }
         const auth = await this.authenticateBearer(req.headers.authorization);
-        if (!auth || auth.authType !== 'firebase') { res.status(401).json({ error: 'Primary mobile authentication required.' }); return; }
+        if (!auth || auth.authType !== 'google') { res.status(401).json({ error: 'Primary mobile authentication required.' }); return; }
         const body = (req.body || {}) as { targetDeviceId?: string; encryptedSnapshot?: string };
         if (!body.targetDeviceId || !ID_REGEX.test(body.targetDeviceId) || typeof body.encryptedSnapshot !== 'string' || body.encryptedSnapshot.length > 65536) { res.status(400).json({ error: 'Invalid sync payload.' }); return; }
         if (!await this.storage.isActiveDevice(auth.uid, body.targetDeviceId)) { res.status(404).json({ error: 'Target linked device is not active.' }); return; }

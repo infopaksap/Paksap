@@ -163,21 +163,17 @@ export async function createPaksapApp(pairingOptions: Partial<PairingEngineOptio
       process.env.TURN_CREDENTIAL?.trim()
     );
     const production = process.env.NODE_ENV === 'production';
-    const firebaseAdminConfigured = Boolean(
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
-      process.env.FIREBASE_SERVICE_ACCOUNT_JSON_BASE64 ||
-      process.env.GOOGLE_APPLICATION_CREDENTIALS
-    );
+    const postgresConfigured = Boolean(process.env.DATABASE_URL && (process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID));
     res.json({
       ok: true,
       service: 'paksap-signaling',
       capabilities: {
         websocketSignaling: true,
-        qrPairing: !production || firebaseAdminConfigured,
+        qrPairing: !production || postgresConfigured,
         turnRelay: turnConfigured,
       },
       warnings: [
-        ...(production && !firebaseAdminConfigured ? ['Firebase Admin credentials are not configured; Firestore-backed QR pairing will not be available.'] : []),
+        ...(production && !postgresConfigured ? ['DATABASE_URL or GOOGLE_CLIENT_ID is missing; PostgreSQL-backed QR pairing will not be available.'] : []),
         ...(production && !process.env.PAKSAP_SESSION_SECRET ? ['PAKSAP_SESSION_SECRET is missing; the service cannot start safely.'] : []),
         ...(!turnConfigured ? ['TURN is not configured; calls may fail on restrictive networks.'] : []),
       ],
@@ -272,13 +268,13 @@ export async function createPaksapApp(pairingOptions: Partial<PairingEngineOptio
           socketToPcToken.delete(ws);
           socketToPcValidatedAt.delete(ws);
           try {
-            const verifiedUser = await pairingEngine.verifyFirebaseIdToken(idToken);
-            if (!verifiedUser.emailVerified || (uid && uid !== verifiedUser.uid)) {
-              throw new Error('Firebase account is unverified or UID does not match.');
+            const verifiedUser = await pairingEngine.verifyGoogleIdToken(idToken);
+            if (!verifiedUser.email || (uid && uid !== verifiedUser.uid)) {
+              throw new Error('Google account does not match the Gmail account ID.');
             }
             uid = verifiedUser.uid;
           } catch {
-            safeSend(ws, { type: 'auth:error', reason: 'A valid, verified Firebase sign-in is required.' });
+            safeSend(ws, { type: 'auth:error', reason: 'A valid Google sign-in is required.' });
             ws.close(4003, 'Authentication required');
             return;
           }
